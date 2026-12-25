@@ -367,6 +367,8 @@ export abstract class AbstractAgent {
       this.activeRunCompletionPromise = new Promise<void>((resolve) => {
         resolveActiveRunCompletion = resolve;
       });
+      // RxJS finalize cannot await. runAgent() and detachActiveRun() wait on this.
+      let runFinalization = Promise.resolve();
 
       const pipeline = pipe(
         () => {
@@ -420,15 +422,20 @@ export abstract class AbstractAgent {
             threadId: this.threadId,
           });
           this.isRunning = false;
-          void this.onFinalize(input, subscribers);
-          resolveActiveRunCompletion?.();
+          const resolveCompletion = resolveActiveRunCompletion;
           resolveActiveRunCompletion = undefined;
           this.activeRunCompletionPromise = undefined;
           this.activeRunDetach$ = undefined;
+          runFinalization = this.onFinalize(input, subscribers).finally(() => {
+            resolveCompletion?.();
+          });
         }),
       );
 
-      await lastValueFrom(pipeline(of(null)));
+      await this.waitForPipelineAndFinalization(
+        lastValueFrom(pipeline(of(null))),
+        () => runFinalization,
+      );
       const newMessages = structuredClone_(this.messages).filter(
         (message: Message) => !currentMessageIds.has(message.id),
       );
@@ -476,6 +483,8 @@ export abstract class AbstractAgent {
       this.activeRunCompletionPromise = new Promise<void>((resolve) => {
         resolveActiveRunCompletion = resolve;
       });
+      // RxJS finalize cannot await. connectAgent() and detachActiveRun() wait on this.
+      let runFinalization = Promise.resolve();
 
       const pipeline = pipe(
         () => defer(() => this.connect(input)),
@@ -500,17 +509,22 @@ export abstract class AbstractAgent {
         }),
         finalize(() => {
           this.isRunning = false;
-          void this.onFinalize(input, subscribers);
-          resolveActiveRunCompletion?.();
+          const resolveCompletion = resolveActiveRunCompletion;
           resolveActiveRunCompletion = undefined;
           this.activeRunCompletionPromise = undefined;
           this.activeRunDetach$ = undefined;
+          runFinalization = this.onFinalize(input, subscribers).finally(() => {
+            resolveCompletion?.();
+          });
         }),
       );
 
       // defaultValue prevents EmptyError when catchError returns EMPTY
       // (e.g. ConnectNotImplementedError path)
-      await lastValueFrom(pipeline(of(null)), { defaultValue: undefined });
+      await this.waitForPipelineAndFinalization(
+        lastValueFrom(pipeline(of(null)), { defaultValue: undefined }),
+        () => runFinalization,
+      );
       const newMessages = structuredClone_(this.messages).filter(
         (message: Message) => !currentMessageIds.has(message.id),
       );
@@ -530,6 +544,39 @@ export abstract class AbstractAgent {
     this.activeRunDetach$.next();
     this.activeRunDetach$?.complete();
     await completion;
+  }
+
+  /**
+   * The pipeline promise settles when the event stream ends. `finalize` starts
+   * `onFinalize` but cannot await it, so this waits for async `onRunFinalized`
+   * mutations before `runAgent()` / `connectAgent()` resolve or reject.
+   * A pipeline error wins over a later finalizer error so abort and stream
+   * failures keep their original rejection.
+   */
+  private async waitForPipelineAndFinalization(
+    pipelineResult: Promise<unknown>,
+    getFinalization: () => Promise<void>,
+  ): Promise<void> {
+    let pipelineError: unknown;
+    let pipelineFailed = false;
+    try {
+      await pipelineResult;
+    } catch (error) {
+      pipelineFailed = true;
+      pipelineError = error;
+    }
+
+    try {
+      await getFinalization();
+    } catch (finalizeError) {
+      if (!pipelineFailed) {
+        throw finalizeError;
+      }
+    }
+
+    if (pipelineFailed) {
+      throw pipelineError;
+    }
   }
 
   /**
